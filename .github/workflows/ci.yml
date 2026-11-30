@@ -14,20 +14,23 @@ concurrency:
 
 jobs:
   build:
-    # Do not run fork-controlled code on a persistent self-hosted runner.
-    if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, ARM64]
+    runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
+
+      - name: Test Pages deployment logic
+        run: node --test scripts/pagesDeployment.test.mjs
 
       - name: Install dependencies
         run: npm ci
