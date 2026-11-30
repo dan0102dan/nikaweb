@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   build:
@@ -126,14 +126,21 @@ jobs:
           echo "::error::Main advanced while this run was building. Publish from the latest main."
           exit 1
 
+      - name: Record the inputs for this publish attempt
+        id: marker
+        run: node scripts/pagesDeployment.mjs begin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_FINGERPRINT: ${{ needs.build.outputs.fingerprint }}
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
         with:
           artifact_name: github-pages-attempt-${{ github.run_attempt }}
 
-      - name: Record the successfully published inputs
-        run: node scripts/pagesDeployment.mjs record
+      - name: Mark the inputs as successfully published
+        run: node scripts/pagesDeployment.mjs complete
         env:
           GH_TOKEN: ${{ github.token }}
-          PAGES_FINGERPRINT: ${{ needs.build.outputs.fingerprint }}
+          PAGES_INPUT_RECORD: ${{ steps.marker.outputs.id }}

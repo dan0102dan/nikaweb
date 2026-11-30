@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fetchAllFiles, updateCodes } from './fetchCodes.js'
-import { fingerprint, isCurrentMain, prepareDeployment, recordDeployment } from './pagesDeployment.mjs'
+import { beginDeployment, completeDeployment, fingerprint, isCurrentMain, prepareDeployment } from './pagesDeployment.mjs'
 
 function disk(...pages) {
     return {
@@ -90,28 +90,43 @@ test('missing history and changes deploy, unchanged inputs skip, manual runs for
     const old = 'a'.repeat(64)
     const current = 'b'.repeat(64)
     const deployments = []
+    const statuses = new Map()
     const request = async (path, body) => {
         if (path === '/git/ref/heads/main') return { object: { sha } }
         if (path === '/deployments?environment=github-pages-inputs&per_page=1') return deployments.slice(0, 1)
+        const statusPath = path.match(/^\/deployments\/(\d+)\/statuses/)
+        if (statusPath) {
+            const id = Number(statusPath[1])
+            if (!body) return statuses.has(id) ? [statuses.get(id)] : []
+            assert.equal(body.state, 'success')
+            statuses.set(id, body)
+            return
+        }
         assert.equal(path, '/deployments')
         assert.equal(body.ref, sha)
         assert.equal(body.environment, 'github-pages-inputs')
         assert.equal(body.auto_merge, false)
         assert.deepEqual(body.required_contexts, [])
-        deployments.unshift(body)
+        const id = deployments.length + 1
+        deployments.unshift({ ...body, id })
+        return { id }
     }
     const check = (value, force = false) => prepareDeployment({ request, current: value, force })
+    const begin = value => beginDeployment({ request, sha, current: value })
+    const complete = id => completeDeployment({ request, id })
     assert.equal(await isCurrentMain(request, sha), true)
     assert.equal(await isCurrentMain(request, 'older-commit'), false)
     assert.equal(await check(old), true)
-    await recordDeployment({ request, sha, current: old })
+    await complete(await begin(old))
     assert.equal(await check(old), false)
     assert.equal(await check(old, true), true)
 
-    // A failed publish never advances the previously recorded inputs.
+    // Until we confirm success, retry even if the inputs revert to an older version.
     assert.equal(await check(current), true)
+    const attempt = await begin(current)
     assert.equal(await check(current), true)
-    await recordDeployment({ request, sha, current })
+    assert.equal(await check(old), true)
+    await complete(attempt)
     assert.equal(await check(current), false)
     assert.equal(await check(old), true)
 })
@@ -120,5 +135,6 @@ test('GitHub read and write failures are surfaced to the workflow', async () => 
     const current = 'a'.repeat(64)
     const request = async () => { throw new Error('GitHub unavailable') }
     await assert.rejects(prepareDeployment({ request, current, force: false }), /GitHub unavailable/)
-    await assert.rejects(recordDeployment({ request, current, sha: 'main' }), /GitHub unavailable/)
+    await assert.rejects(beginDeployment({ request, current, sha: 'main' }), /GitHub unavailable/)
+    await assert.rejects(completeDeployment({ request, id: 1 }), /GitHub unavailable/)
 })

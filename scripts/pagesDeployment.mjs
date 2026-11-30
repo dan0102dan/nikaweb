@@ -43,20 +43,35 @@ async function githubRequest(path, body) {
 export async function prepareDeployment({ request, current, force }) {
     if (force) return true
     const [last] = await request(`/deployments?environment=${markerEnvironment}&per_page=1`)
-    return current !== last?.payload?.fingerprint
+    if (current !== last?.payload?.fingerprint) return true
+
+    // The last attempt may have published but stopped before recording success.
+    const [status] = await request(`/deployments/${last.id}/statuses?per_page=1`)
+    return status?.state !== 'success'
 }
 
-export async function recordDeployment({ request, sha, current }) {
+export async function beginDeployment({ request, sha, current }) {
     if (!/^[a-f0-9]{64}$/.test(current)) throw new Error('Missing or invalid Pages fingerprint')
-    await request('/deployments', {
+    const { id } = await request('/deployments', {
         ref: sha,
         task: 'record-pages-inputs',
         auto_merge: false,
         required_contexts: [],
         environment: markerEnvironment,
         production_environment: false,
-        description: 'Inputs of the last successful Pages publish',
+        description: 'Inputs for this Pages publish attempt',
         payload: { fingerprint: current },
+    })
+    if (!Number.isSafeInteger(id) || id < 1) throw new Error('Invalid Pages input record ID')
+    return id
+}
+
+export async function completeDeployment({ request, id }) {
+    if (!/^[1-9][0-9]*$/.test(id)) throw new Error('Missing or invalid Pages input record ID')
+    await request(`/deployments/${id}/statuses`, {
+        state: 'success',
+        auto_inactive: false,
+        description: 'Pages published successfully',
     })
 }
 
@@ -85,8 +100,15 @@ async function run(command) {
             console.log(deploy ? 'Pages build required.' : 'Pages inputs match the last successful publish.')
             break
         }
-        case 'record':
-            await recordDeployment({ request: githubRequest, sha: env.GITHUB_SHA, current: env.PAGES_FINGERPRINT })
+        case 'begin':
+            output('id', await beginDeployment({
+                request: githubRequest,
+                sha: env.GITHUB_SHA,
+                current: env.PAGES_FINGERPRINT,
+            }))
+            break
+        case 'complete':
+            await completeDeployment({ request: githubRequest, id: env.PAGES_INPUT_RECORD })
             break
         default:
             throw new Error(`Unknown command: ${command}`)
