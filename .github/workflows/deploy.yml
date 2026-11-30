@@ -5,25 +5,35 @@ on:
     branches:
       - main
   schedule:
-    - cron: '0 * * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, ARM64]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      deployments: read
+      pages: read
+    outputs:
+      deploy: ${{ steps.inputs.outputs.deploy }}
+      fingerprint: ${{ steps.inputs.outputs.fingerprint }}
+      attempt: ${{ steps.inputs.outputs.attempt }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -31,33 +41,99 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
+      - name: Check that this run targets current main
+        id: main
+        run: node scripts/pagesDeployment.mjs check-main
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Install dependencies
+        if: steps.main.outputs.current == 'true'
         run: npm ci
 
-      - name: Run fetchCodes script
+      - name: Fetch codes
+        if: steps.main.outputs.current == 'true'
         run: node scripts/fetchCodes.js
         env:
           YANDEX_KEY: ${{ secrets.YANDEX_KEY }}
 
+      - name: Compare with the last successful publish
+        if: steps.main.outputs.current == 'true'
+        id: inputs
+        run: node scripts/pagesDeployment.mjs prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Setup Pages
+        if: steps.inputs.outputs.deploy == 'true'
+        uses: actions/configure-pages@v5
+
       - name: Build project
+        if: steps.inputs.outputs.deploy == 'true'
         run: npm run build
 
       - name: Upload GitHub Pages artifact
+        if: steps.inputs.outputs.deploy == 'true'
         uses: actions/upload-pages-artifact@v4
         with:
+          name: github-pages-attempt-${{ github.run_attempt }}
           path: ./build
+          retention-days: 1
 
   deploy:
+    needs: build
+    if: needs.build.outputs.deploy == 'true'
+    runs-on: [self-hosted, Linux, ARM64]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      deployments: write
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: [self-hosted, Linux, ARM64]
-    needs: build
 
     steps:
+      - name: Require a build from this attempt
+        env:
+          BUILD_ATTEMPT: ${{ needs.build.outputs.attempt }}
+        run: |
+          if [ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]; then
+            echo "::error::Start a new workflow run to fetch fresh codes and rebuild before publishing."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check that this run targets current main
+        id: main
+        run: node scripts/pagesDeployment.mjs check-main
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Reject a superseded build
+        if: steps.main.outputs.current != 'true'
+        run: |
+          echo "::error::Main advanced while this run was building. Publish from the latest main."
+          exit 1
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-attempt-${{ github.run_attempt }}
+
+      - name: Record the successfully published inputs
+        run: node scripts/pagesDeployment.mjs record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_FINGERPRINT: ${{ needs.build.outputs.fingerprint }}
